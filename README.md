@@ -1,73 +1,142 @@
-# 2026 Machines Work Sample
+# Machines Work Sample
 
-This is the only programming challenge we're going to give you for this role. It's intentionally challenging and the bar for it is high.
+This is a prototype VM orchestrator written in Go. It uses `github.com/superfly/fsm` for machine lifecycle workflows and SQLite for the orchestrator's durable domain state.
 
-At [github.com/superfly/fsm](https://github.com/superfly/fsm) you'll find the FSMv2 library that's at the heart of `flyd`, our orchestrator. You'll need to figure out what it is, how it works, and how to use it.
+The implementation intentionally does not start real VMs. VM start/stop actions go through a simulated driver; the runtime persists lifecycle state and the driver prints the action being simulated.
 
-### Your task
+## Design
 
-Using the FSMv2 library in at least some capacity, we want you to prototype a virtual machine orchestrator.
+The prototype assumes one active orchestrator process owns a data directory at a time. CLI commands enforce this with an advisory `orchestrator.lock` file. The lock file records diagnostic owner metadata such as PID, hostname, and start time, but the OS `flock` remains the source of truth for ownership. The lock is separate from SQLite's database files because it claims ownership of both the SQLite state and the FSM history directory. This prevents accidental double-starts, but it is not active/active distributed coordination.
 
-Your orchestrator should start and stop multiple VMs on a single host. The lifecycle of a VM (from “starting” to “terminated”) can be complicated and we will evaluate the decisions you make about how to model that lifecycle.
+Persistent state is split by responsibility:
 
-Your orchestration code should implement scheduling/placement, across multiple hosts. It’s up to you how to structure that (you might or might not want to use FSMv2 for it).
+- `orchestrator.sqlite` stores hosts, machines, assignments, and rejection reasons.
+- `fsm/` stores FSMv2's internal BoltDB workflow/event history.
 
-**You do not actually need to deploy across real hosts.**
-How you implement scheduling/placement is up to you. Keep in mind that it's a deceptively hard problem. You'll need to demonstrate that your placement is resilient.
+Machine records are the source of truth for placement. Host utilization is reconstructed from non-terminal machine assignments, so a restart can recover the orchestrator's view from SQLite. On resume, the runtime first asks FSMv2 to continue persisted workflow runs, then reconciles any incomplete SQLite-visible lifecycle states by starting a new idempotent FSM run from the persisted machine record. The store and driver do not advance VM lifecycle states outside the FSM path.
 
-**Persist your decisions.** It should be possible to reconstruct the state of the orchestrator across multiple runs.
+The runtime exposes submit-and-wait APIs to demonstrate FSMv2's asynchronous workflow model. Submitting a start or stop enqueues an FSM run and returns immediately; callers that need the final state can wait for that run. The CLI waits so one-shot demo commands finish deterministically before the process exits.
 
-### Tips
+Loading a hosts file reconciles the configured fleet. Hosts present in the file are inserted or updated, and previously known hosts omitted from the file are disabled so they are not considered for new placements. Existing machine assignments remain persisted for reconstruction and auditability.
 
-### Fleet and resource model
-- If you’re modeling hosts in a fleet: each has a finite total capacity for CPU, memory, and storage.
-- Track how much of each resource is in use so placement respects capacity.
-- Handle over-commit.
-- Use consistent units and document your choice (for example: CPU in cores, memory in MiB, disk in GiB). Consistency and clarity matter more than the exact units.
-- Hosts may be supplied at startup (for example via config/JSON). Placement requests can come from a CLI or a programmatic API—document how to run and interact with your solution.
+## Lifecycle
 
-### FSM workflow and placement
-- The FSM may represent a single “start machine” request or the scheduler as a whole, but placement must be a distinct state or transition, not a helper function called “from the side”.
-- The placement step must decide which host runs the machine or that the request cannot be placed (e.g. no hosts, or no host has enough capacity).
-- That decision should be visible as a clear state or transition—e.g. “scheduling” → “scheduled (host chosen)” or “rejected (no fit)”.
+Start machine FSM:
 
-### Persistence and determinism
-- Persist host capacity, utilization, and machine assignments (for example in BoltDB, which the FSM library already uses, or in SQLite). You may use the same BoltDB instance as FSM or a separate store; just document what you chose.
-- When multiple hosts can satisfy a request, your strategy (for example best‑fit, least‑loaded, round‑robin) should be well‑defined and documented.
+```text
+validating -> scheduling -> provisioning -> running -> finished
+```
 
-### Demonstrating behavior
-- You do not need to simulate the entire Fly.io control plane.
-- A small CLI or a set of tests that drive this FSM (including the scheduling transition) is enough, as long as placement is real and:
-  - Respects capacity
-  - Handles no‑fit (reject the request)
-  - Handles exact‑fit / single‑candidate
-  - Handles multiple candidates (with your documented strategy)
+Stop machine FSM:
 
-We intentionally have very little advice or documentation beyond this. Several of us have run through the challenge; there isn't just one “right” shape for a successful solution.
+```text
+loading -> stopping -> terminated -> finished
+```
 
-**We expect you to use coding agents to help you solve this.** You don't have to, of course. Just be aware that we’ve all solved this with coding agents ourselves, and the most basic “vanilla” Claude Code spits out for this challenge is unlikely to clear our bar. We need to see human thinking, not just agentic coding.
+The `scheduling` transition is the real placement decision. It persists a durable machine state of `scheduled` with the chosen host before provisioning starts. If no host fits, it persists the `rejected` machine state and reason, then returns `fsm.Abort(...)` so the workflow terminates instead of retrying forever.
 
----
+VM driver calls are synchronous at the driver boundary; the FSM workflow is the asynchronous/retryable unit. The FSM records that a machine is provisioning or stopping, asks the driver to start/stop it, then advances the machine state. The stop workflow has one extra persisted SQLite state, `releasing`, between the driver stop and `terminated`; capacity is released once the machine reaches `releasing`.
 
-### Requirements and constraints
+Recovery assumes VM driver operations are idempotent by machine ID. A crash after `provisioning` is persisted but before `running`, or after `stopping` is persisted but before `releasing`, may cause resume/reconcile to call `Start` or `Stop` again. The simulated driver is intentionally harmless; a real driver would need to treat repeated start/stop requests as convergence checks.
 
-- Time: We're not timing you (but this should take a couple of hours of interactive effort, not days, and then however long your agent takes if you're using one).
-- Language: The core tool should be written in Go. You can write and call out to shell scripts, but the main logic belongs in Go.
-- Demonstration: We will not evaluate your tests for coverage or style, but a CLI or tests are a fine way to demonstrate the FSM and placement.
-- Dependencies: Use whichever libraries you like.
-- Help and questions: We can't offer much help or answer many questions. A successful solution:
-  - Uses the FSM library for the machine lifecycle, including a clear placement step.
-  - Persists host and machine state.
-  - Uses a placement strategy that you document.
-  - Handles no‑fit and multi‑candidate cases.
-- We want to see your thinking.
+## Placement Policy
 
-**We expect most of you to use coding agents to help you solve this.** If you do, please record your prompts in `LLM_PROMPTS.md`. If you don't use coding agents, please let us know that too.
+Units:
 
----
+- CPU: millicores internally; CLI accepts cores.
+- Memory: MiB.
+- Disk: GiB.
 
-### Submitting your work
+CPU may be overcommitted per host. Memory and disk are hard limits.
 
-Do all of your work here in this private repo, push your code to the `main` branch, and then tell us when you're done.
+```text
+effective_cpu = total_cpu * cpu_overcommit
 
-Please be sure to preserve the initial commit history. It's helpful to us when viewing the diff of changes.
+A host fits if:
+  used_cpu + requested_cpu <= effective_cpu
+  used_memory_mib + requested_memory_mib <= total_memory_mib
+  used_disk_gib + requested_disk_gib <= total_disk_gib
+```
+
+When multiple hosts fit, the scheduler uses deterministic best-fit:
+
+1. For each candidate, calculate remaining resource ratios after placement:
+   `remaining_cpu / effective_cpu`, `remaining_memory_mib / total_memory_mib`, and `remaining_disk_gib / total_disk_gib`.
+2. Score the candidate as the largest of those ratios: `score = max(cpu_ratio, memory_ratio, disk_ratio)`.
+3. Choose the host with the smallest score.
+4. Break ties by host ID.
+
+This packs machines onto the host where the request leaves the least dominant headroom, while still respecting every hard capacity check above.
+
+## Host Config
+
+Hosts are loaded from JSON with `init --hosts`. The example file shows all supported fields:
+
+```json
+{
+  "id": "host-a",
+  "cpu_cores": 4,
+  "memory_mib": 4096,
+  "disk_gib": 100,
+  "cpu_overcommit": 1.0,
+  "enabled": true
+}
+```
+
+`cpu_overcommit` defaults to `1.0` when omitted. `enabled` defaults to `true`. Duplicate host IDs in one config file are rejected. When a later hosts file omits a previously known host, that host is disabled for new placements instead of being deleted.
+
+When a start request cannot be placed, the CLI prints the persisted `rejected` machine and its rejection reason. This is treated as a scheduling decision, not as a process error.
+
+## Running
+
+Create a fleet:
+
+```sh
+go run ./cmd/orchestrator init --db ./data --hosts hosts.example.json
+```
+
+Start machines:
+
+```sh
+go run ./cmd/orchestrator machines start --db ./data --id vm1 --cpu 2 --memory 1024 --disk 20
+go run ./cmd/orchestrator machines start --db ./data --id vm2 --cpu 6 --memory 4096 --disk 50
+```
+
+List state:
+
+```sh
+go run ./cmd/orchestrator hosts list --db ./data
+go run ./cmd/orchestrator machines list --db ./data
+```
+
+Stop a machine:
+
+```sh
+go run ./cmd/orchestrator machines stop --db ./data vm1
+```
+
+Resume active FSM workflows after restart:
+
+```sh
+go run ./cmd/orchestrator resume --db ./data
+```
+
+## Testing
+
+```sh
+go test ./...
+```
+
+The test suite covers:
+
+- no hosts and no-fit rejection
+- multiple machines sharing one host within capacity
+- exact-fit placement
+- single-candidate placement
+- multi-candidate deterministic best-fit placement
+- CPU overcommit with memory/disk hard limits
+- invalid non-finite CPU input
+- host config reconciliation
+- restart reconstruction from SQLite
+- resume reconciliation for incomplete start/stop states
+- stop/release behavior

@@ -1,0 +1,21 @@
+{
+  "hosts": [
+    {
+      "id": "host-a",
+      "cpu_cores": 4,
+      "memory_mib": 4096,
+      "disk_gib": 100,
+      "cpu_overcommit": 1.0,
+      "enabled": true
+    },
+    {
+      "id": "host-b",
+      "cpu_cores": 8,
+      "memory_mib": 8192,
+      "disk_gib": 200,
+      "cpu_overcommit": 1.5,
+      "enabled": true
+    }
+  ]
+}
+
